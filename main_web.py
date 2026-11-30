@@ -9,6 +9,7 @@ import flet as ft
 
 import gui
 import predictor
+import scraper
 
 
 def main(page: ft.Page) -> None:
@@ -25,6 +26,9 @@ try:
     predictor.initialize()
 except FileNotFoundError:
     pass  # モデル未生成時はエラーにしない（GUI側でハンドリング）
+
+# 開催会場（今日・明日）を裏で取っておき、1時間ごとに取り直す
+scraper.start_venue_refresher()
 
 ft.run(
     main,

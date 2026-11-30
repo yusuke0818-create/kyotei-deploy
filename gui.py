@@ -5,6 +5,7 @@
 
 import json
 import threading
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import flet as ft
@@ -133,33 +134,131 @@ def _score_bar(item: dict) -> ft.Container:
     )
 
 
+# 結果画面の更新ボタンのラベル（名前を変えるときはここだけ直す）
+REFRESH_LABEL = "最新に更新"
+
+
+async def _load_disabled_features(page: ft.Page) -> list[str]:
+    """予測設定で外されている項目の一覧を返す。"""
+    settings_json = await page.shared_preferences.get(SETTINGS_KEY)
+    settings = (
+        json.loads(settings_json)
+        if settings_json
+        else {f: True for f in FEATURE_LABELS}
+    )
+    return [f for f, v in settings.items() if not v]
+
+
+def _fetch_and_predict(vc: str, vn: str, rno: int, disabled: list[str]) -> dict | None:
+    """公式サイトから5ページを並列取得して予測する。出走情報が取れなければ None。"""
+    today = scraper.today_jst()
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        fut_entries = ex.submit(scraper.get_race_entries, vc, rno, today)
+        fut_bi      = ex.submit(scraper.get_before_info,  vc, rno, today)
+        fut_odds    = ex.submit(scraper.get_odds,          vc, rno, today)
+        fut_2f      = ex.submit(scraper.get_odds_2f,       vc, rno, today)
+        fut_3f      = ex.submit(scraper.get_odds_3f,       vc, rno, today)
+    entries = fut_entries.result()
+    if not entries:
+        return None
+    result = predictor.predict(
+        entries, fut_bi.result(), fut_odds.result(), fut_2f.result(), fut_3f.result(),
+        venue_code=vc, race_no=rno,
+        disabled_features=disabled if disabled else None,
+    )
+    result["venue_code"] = vc
+    result["venue_name"] = vn
+    result["race_no"] = rno
+    # 取得時刻（日本時間）。結果画面に「HH:MM 時点」と表示する
+    result["fetched_at"] = datetime.now(scraper._JST).strftime("%H:%M")
+    return result
+
+
 # ── 結果画面 ────────────────────────────────────────────────────
 def build_result_screen(page: ft.Page, result: dict) -> None:
     controls = []
 
     # ヘッダー（戻るボタン付き）
+    # 更新中に「戻る」を押されたら、取得が終わっても結果画面に戻さない
+    left = {"v": False}
+
     def go_back(e):
+        left["v"] = True
         page.scroll = ft.ScrollMode.AUTO
         build_top_screen(page)
 
+    # 更新ボタン：同じレースを取り直して画面を差し替える。取れるまでは今の結果を表示したまま
+    refresh_status = ft.Text("", size=11, color=C_SUB)
+    refresh_btn = ft.TextButton(
+        REFRESH_LABEL,
+        icon=ft.icons.Icons.REFRESH,
+        style=ft.ButtonStyle(
+            # 更新中（押せない間）はグレーにする
+            color={ft.ControlState.DISABLED: C_DIS_TEXT, ft.ControlState.DEFAULT: C_ACCENT},
+            icon_color={ft.ControlState.DISABLED: C_DIS_TEXT, ft.ControlState.DEFAULT: C_ACCENT},
+            padding=_pad(h=6, v=4),
+        ),
+    )
+
+    def _set_refresh(busy: bool, text: str, color: str = C_SUB) -> None:
+        refresh_btn.disabled = busy
+        refresh_status.value = text
+        refresh_status.color = color
+        try:
+            page.update()
+        except Exception:
+            pass  # セッション切断時など更新失敗は無視
+
+    async def on_refresh(e):
+        if refresh_btn.disabled:
+            return  # 更新中の連打は無視
+        disabled = await _load_disabled_features(page)
+        if len(disabled) == len(FEATURE_LABELS):
+            _set_refresh(False, "予測項目が0件です。設定画面で1つ以上チェックしてください", C_ERROR)
+            return
+        _set_refresh(True, "更新中… しばらくお待ちください", C_WARN)
+
+        def _run():
+            try:
+                new_result = _fetch_and_predict(
+                    result["venue_code"], result["venue_name"], result["race_no"], disabled,
+                )
+            except Exception:
+                new_result = None
+            if left["v"]:
+                return
+            if new_result is None:
+                _set_refresh(False, "更新できませんでした。時間をおいてもう一度お試しください", C_ERROR)
+                return
+            build_result_screen(page, new_result)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    refresh_btn.on_click = on_refresh
+
+    subtitle = f"{result['venue_name']} 第{result['race_no']}R"
+    if result.get("fetched_at"):
+        subtitle += f"（{result['fetched_at']} 時点）"
+
     controls.append(ft.Container(
-        content=ft.Row([
-            ft.Column([
-                ft.Text(
-                    "競艇舟券予想ツール", size=16,
-                    color=C_TITLE, weight=ft.FontWeight.BOLD,
+        content=ft.Column([
+            ft.Row([
+                ft.Column([
+                    ft.Text(
+                        "競艇舟券予想ツール", size=16,
+                        color=C_TITLE, weight=ft.FontWeight.BOLD,
+                    ),
+                    ft.Text(subtitle, size=12, color=C_SUB),
+                ], spacing=2, expand=True),
+                ft.TextButton(
+                    "< 戻る",
+                    style=ft.ButtonStyle(color=C_SUB),
+                    on_click=go_back,
                 ),
-                ft.Text(
-                    f"{result['venue_name']} 第{result['race_no']}R",
-                    size=12, color=C_SUB,
-                ),
-            ], spacing=2, expand=True),
-            ft.TextButton(
-                "< 戻る",
-                style=ft.ButtonStyle(color=C_SUB),
-                on_click=go_back,
-            ),
-        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+            ft.Row([refresh_status, refresh_btn],
+                   alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        ], spacing=0),
         bgcolor=C_CARD,
         padding=_pad(h=14, v=10),
         border=ft.Border(bottom=ft.BorderSide(1, C_BORDER)),
@@ -439,7 +538,7 @@ def build_top_screen(page: ft.Page) -> None:
                 color=C_TITLE, weight=ft.FontWeight.BOLD,
             ),
             ft.Row([
-                ft.Text("v2.1", size=11, color=C_SUB),
+                ft.Text("v3.0", size=11, color=C_SUB),
                 ft.IconButton(
                     icon=ft.icons.Icons.SETTINGS,
                     icon_color=C_SUB,
@@ -455,16 +554,27 @@ def build_top_screen(page: ft.Page) -> None:
     )
 
     # ── 会場ボタン ────────────────────────────────────────────
-    def make_venue_btn(name: str, code: str) -> ft.OutlinedButton:
-        btn = ft.OutlinedButton(
-            name,
-            style=ft.ButtonStyle(
-                color=C_SUB,
-                side={"": ft.BorderSide(1, C_BORDER)},
+    def _venue_style(kind: str) -> ft.ButtonStyle:
+        """会場ボタンの見た目。kind: "normal"（押せる）/ "selected"（選択中）/ "disabled"（グレー）"""
+        if kind == "disabled":
+            return ft.ButtonStyle(
+                color=C_DIS_TEXT, bgcolor=C_DIS_BG,
+                side={"": ft.BorderSide(1, C_DIS_SIDE)},
                 padding=_pad(h=4, v=4),
                 shape=ft.RoundedRectangleBorder(radius=6),
-            ),
+            )
+        sel = kind == "selected"
+        return ft.ButtonStyle(
+            color="#FFFFFF" if sel else C_SUB,
+            bgcolor=C_ACCENT if sel else "transparent",
+            side={"": ft.BorderSide(1, C_ACCENT if sel else C_BORDER)},
+            padding=_pad(h=4, v=4),
+            shape=ft.RoundedRectangleBorder(radius=6),
         )
+
+    def make_venue_btn(name: str, code: str) -> ft.OutlinedButton:
+        # 開催会場がわかるまではグレー（押せない）にしておく
+        btn = ft.OutlinedButton(name, style=_venue_style("disabled"), disabled=True)
         state["venue_btn"][code] = btn
 
         def on_click(e, c=code, n=name):
@@ -472,13 +582,7 @@ def build_top_screen(page: ft.Page) -> None:
             for k, b in state["venue_btn"].items():
                 if b.disabled:
                     continue
-                b.style = ft.ButtonStyle(
-                    color="#FFFFFF" if k == c else C_SUB,
-                    bgcolor=C_ACCENT if k == c else "transparent",
-                    side={"": ft.BorderSide(1, C_ACCENT if k == c else C_BORDER)},
-                    padding=_pad(h=4, v=4),
-                    shape=ft.RoundedRectangleBorder(radius=6),
-                )
+                b.style = _venue_style("selected" if k == c else "normal")
                 b.update()
             state["venue_code"] = c
             state["venue_name"] = n
@@ -498,15 +602,8 @@ def build_top_screen(page: ft.Page) -> None:
 
     # ── レース番号ボタン ──────────────────────────────────────
     def make_race_btn(rno: int) -> ft.OutlinedButton:
-        btn = ft.OutlinedButton(
-            f"{rno}R",
-            style=ft.ButtonStyle(
-                color=C_SUB,
-                side={"": ft.BorderSide(1, C_BORDER)},
-                padding=_pad(h=4, v=4),
-                shape=ft.RoundedRectangleBorder(radius=6),
-            ),
-        )
+        # 開催会場がわかるまではグレー（押せない）にしておく
+        btn = ft.OutlinedButton(f"{rno}R", style=_venue_style("disabled"), disabled=True)
         state["race_btn"][rno] = btn
 
         def on_click(e, r=rno):
@@ -564,13 +661,7 @@ def build_top_screen(page: ft.Page) -> None:
                 pass  # セッション切断時など更新失敗は無視
 
     async def on_fetch(e):
-        settings_json = await page.shared_preferences.get(SETTINGS_KEY)
-        settings = (
-            json.loads(settings_json)
-            if settings_json
-            else {f: True for f in FEATURE_LABELS}
-        )
-        disabled = [f for f, v in settings.items() if not v]
+        disabled = await _load_disabled_features(page)
 
         if len(disabled) == len(FEATURE_LABELS):
             _update_ui("予測項目が0件です。設定画面で1つ以上チェックしてください", C_ERROR, False)
@@ -587,36 +678,12 @@ def build_top_screen(page: ft.Page) -> None:
 
         def _run():
             try:
-                today = scraper.today_jst()
-                vc = state["venue_code"]
-                rno = state["race_no"]
-                vn = state["venue_name"]
-
-                # entries を含む5リクエストを全て並列取得
-                with ThreadPoolExecutor(max_workers=5) as ex:
-                    fut_entries = ex.submit(scraper.get_race_entries, vc, rno, today)
-                    fut_bi      = ex.submit(scraper.get_before_info,  vc, rno, today)
-                    fut_odds    = ex.submit(scraper.get_odds,          vc, rno, today)
-                    fut_2f      = ex.submit(scraper.get_odds_2f,       vc, rno, today)
-                    fut_3f      = ex.submit(scraper.get_odds_3f,       vc, rno, today)
-                entries     = fut_entries.result()
-                before_info = fut_bi.result()
-                odds        = fut_odds.result()
-                odds_2f     = fut_2f.result()
-                odds_3f     = fut_3f.result()
-
-                if not entries:
+                result = _fetch_and_predict(
+                    state["venue_code"], state["venue_name"], state["race_no"], disabled,
+                )
+                if result is None:
                     _update_ui("出走情報を取得できませんでした（E001）", C_ERROR, False)
                     return
-
-                result = predictor.predict(
-                    entries, before_info, odds, odds_2f, odds_3f,
-                    venue_code=vc, race_no=rno,
-                    disabled_features=disabled if disabled else None,
-                )
-                result["venue_name"] = vn
-                result["race_no"] = rno
-
                 build_result_screen(page, result)
 
             except Exception as ex:
@@ -627,24 +694,24 @@ def build_top_screen(page: ft.Page) -> None:
     fetch_btn.on_click = on_fetch
 
     # ── スケジュール非活性化ヘルパー ──────────────────────────────
-    def _apply_venue_schedule() -> None:
-        """本日非開催の会場ボタンを非活性化する。"""
-        if not state["schedule"]:
-            return  # 取得失敗時は全会場を有効のまま維持
-        active = set(state["schedule"].keys())
+    def _apply_venue_schedule(active: set[str], note: str = "") -> None:
+        """開催会場（active）のボタンだけを押せるようにし、それ以外はグレーにする。"""
+        if state["venue_code"] and state["venue_code"] not in active:
+            # 選択中の会場が中止などで非開催になった場合は選択を外す
+            state["venue_code"] = None
+            state["venue_name"] = None
+            state["race_no"] = None
         for code, btn in state["venue_btn"].items():
-            if code not in active:
-                btn.style = ft.ButtonStyle(
-                    color=C_DIS_TEXT, bgcolor=C_DIS_BG,
-                    side={"": ft.BorderSide(1, C_DIS_SIDE)},
-                    padding=_pad(h=4, v=4),
-                    shape=ft.RoundedRectangleBorder(radius=6),
-                )
+            if code in active:
+                btn.disabled = False
+                btn.style = _venue_style("selected" if code == state["venue_code"] else "normal")
+            else:
                 btn.disabled = True
-        try:
-            page.update()
-        except Exception:
-            pass
+                btn.style = _venue_style("disabled")
+        venue_note.value = note
+        venue_note.color = C_SUB
+        # レース：会場を選んでいればその会場の状況で、未選択なら全レースを押せるようにする
+        _apply_race_schedule(state["venue_code"] or "")
 
     def _apply_race_schedule(vc: str) -> None:
         """終了済みレースボタンを非活性化する。スケジュール未取得時は全レース有効。"""
@@ -685,9 +752,35 @@ def build_top_screen(page: ft.Page) -> None:
 
     def _load_schedule() -> None:
         state["schedule"] = {s["venue_code"]: s for s in scraper.get_today_schedule()}
-        _apply_venue_schedule()
-        if state["venue_code"]:
-            _apply_race_schedule(state["venue_code"])
+        cached = scraper.get_cached_venues()
+        if state["schedule"]:
+            _apply_venue_schedule(set(state["schedule"].keys()))
+        elif cached:
+            # 最新が取れなければ、記憶している開催会場を使う
+            _apply_venue_schedule(cached)
+        else:
+            # 最新も記憶も取れない場合は、使えなくならないよう全会場を押せるようにする
+            _apply_venue_schedule(
+                set(scraper.VENUE_CODES.values()),
+                "開催情報を取得できなかったため、全会場を表示しています",
+            )
+
+    # ── 開催会場の初期表示 ─────────────────────────────────────
+    # 記憶があれば最初から開催会場だけ押せる状態で表示する。なければ全会場グレーで待つ
+    venue_note = ft.Text("", size=11, color=C_SUB)
+    cached = scraper.get_cached_venues()
+    if cached:
+        for code, btn in state["venue_btn"].items():
+            if code in cached:
+                btn.disabled = False
+                btn.style = _venue_style("normal")
+        for btn in state["race_btn"].values():
+            btn.disabled = False
+            btn.style = _venue_style("normal")
+    else:
+        # 取得中のメッセージは予想取得・更新中と同じオレンジ（C_WARN）
+        venue_note.value = "開催会場を確認中…"
+        venue_note.color = C_WARN
 
     # ── ページ組み立て ─────────────────────────────────────────
     page.controls.clear()
@@ -696,6 +789,7 @@ def build_top_screen(page: ft.Page) -> None:
         ft.Container(
             content=ft.Column([
                 _label("会場を選択"),
+                venue_note,
                 venue_grid,
                 _label("レース番号を選択"),
                 race_grid,

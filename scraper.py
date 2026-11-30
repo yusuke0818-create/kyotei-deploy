@@ -4,6 +4,7 @@
 # 依存ライブラリ：requests, beautifulsoup4
 
 import re
+import threading
 import time
 import unicodedata
 from datetime import datetime, timezone, timedelta
@@ -445,31 +446,19 @@ def get_odds_3f(venue_code: str, race_no: int, date_str: str) -> dict[str, float
     return odds
 
 
-def get_today_schedule() -> list[dict]:
-    """本日の開催場一覧と現在/次レース番号を返す。
-    [{"venue_code": "01", "venue_name": "桐生", "current_race": 5}, ...]
-    current_race: インデックスページの会場リンクから抽出したレース番号。
-                  取得できない場合は None（GUIでは全レース有効扱い）。
+def _schedule_links(soup: BeautifulSoup, date_str: str):
+    """一覧ページのリンクから、指定日の会場コードとレース番号を取り出す。
+    返り値：(開催会場の集合, 結果リンクのある rno, 出走表リンクのある rno)
     """
-    today_str = today_jst()
-
-    url = f"{BASE_URL}/owpc/pc/race/index"
-    soup = _fetch(url, skip_sleep=True)
-    if soup is None:
-        return []
-
-    # venue_code -> 結果ページが存在するrnoの集合
     finished: dict[str, set[int]] = {}
-    # venue_code -> 出走表ページが存在するrnoの集合
     racelist_set: dict[str, set[int]] = {}
-    # 開催中会場の集合
     active: set[str] = set()
-
     for a in soup.find_all("a", href=True):
         href = a["href"]
-        # 昨日以前のリンク（hd=YYYYMMDD が今日と異なる）は除外する
+        # 指定日以外のリンク・日付のないリンク（会場紹介ページなど）は除外する
+        # （深夜は日付なしの一覧が前日の内容のため、会場紹介リンクを数えると前日の会場になる）
         hd_match = re.search(r"hd=(\d{8})", href)
-        if hd_match and hd_match.group(1) != today_str:
+        if not hd_match or hd_match.group(1) != date_str:
             continue
         m = re.search(r"jcd=(\d{2})", href)
         if not m:
@@ -484,6 +473,88 @@ def get_today_schedule() -> list[dict]:
             finished.setdefault(code, set()).add(rno)
         if "racelist" in href:
             racelist_set.setdefault(code, set()).add(rno)
+    return active, finished, racelist_set
+
+
+# ── 開催会場の記憶（サーバー全体で共有）──────────────────────────
+# 一覧ページの応答は約8秒かかるため、開催会場だけはサーバーが先に取っておき、
+# トップ画面を開いた瞬間に使えるようにする（レースの終了状況は毎回最新を読む）。
+# 日付を指定すると翌日分も前日のうちに取れる（2026-11-11 確認）。
+VENUE_REFRESH_SEC = 3600
+_venue_cache: dict[str, set[str]] = {}  # "YYYYMMDD" -> 開催会場コードの集合
+_venue_lock = threading.Lock()
+_refresher_started = False
+
+
+def _set_cached_venues(date_str: str, codes: set[str]) -> None:
+    with _venue_lock:
+        _venue_cache[date_str] = set(codes)
+        # 前日以前の分は捨てる
+        for d in [d for d in _venue_cache if d < today_jst()]:
+            del _venue_cache[d]
+
+
+def get_cached_venues(date_str: str | None = None) -> set[str] | None:
+    """覚えている開催会場を返す。まだ取れていなければ None。"""
+    with _venue_lock:
+        codes = _venue_cache.get(date_str or today_jst())
+        return set(codes) if codes is not None else None
+
+
+def fetch_venues(date_str: str) -> set[str] | None:
+    """指定日の開催会場を一覧ページから取得する。取得失敗・0会場は None。"""
+    soup = _fetch(f"{BASE_URL}/owpc/pc/race/index?hd={date_str}", skip_sleep=True)
+    if soup is None:
+        return None
+    active, _, _ = _schedule_links(soup, date_str)
+    return active or None
+
+
+def refresh_venue_cache() -> None:
+    """今日と明日の開催会場を取り直して覚える。"""
+    today = datetime.now(_JST)
+    for d in (today, today + timedelta(days=1)):
+        date_str = d.strftime("%Y%m%d")
+        codes = fetch_venues(date_str)
+        if codes:
+            _set_cached_venues(date_str, codes)
+
+
+def start_venue_refresher(interval_sec: int = VENUE_REFRESH_SEC) -> None:
+    """起動時と、その後 interval_sec ごとに開催会場を取り直す（裏で動かす）。"""
+    global _refresher_started
+    if _refresher_started:
+        return
+    _refresher_started = True
+
+    def _loop():
+        while True:
+            try:
+                refresh_venue_cache()
+            except Exception as e:
+                print(f"[WARN] 開催会場の取得に失敗: {e}")
+            time.sleep(interval_sec)
+
+    threading.Thread(target=_loop, daemon=True).start()
+
+
+def get_today_schedule() -> list[dict]:
+    """本日の開催場一覧と現在/次レース番号を返す。
+    [{"venue_code": "01", "venue_name": "桐生", "current_race": 5}, ...]
+    current_race: インデックスページの会場リンクから抽出したレース番号。
+                  取得できない場合は None（GUIでは全レース有効扱い）。
+    取得できた開催会場は記憶にも反映する（当日の中止などを取り込むため）。
+    """
+    today_str = today_jst()
+
+    url = f"{BASE_URL}/owpc/pc/race/index"
+    soup = _fetch(url, skip_sleep=True)
+    if soup is None:
+        return []
+
+    active, finished, racelist_set = _schedule_links(soup, today_str)
+    if active:
+        _set_cached_venues(today_str, active)
 
     result = []
     for code in active:
