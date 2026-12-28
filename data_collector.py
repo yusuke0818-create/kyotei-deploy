@@ -3,17 +3,29 @@ import asyncio
 import json
 import os
 import re
+import ssl
 import unicodedata
 from datetime import date, datetime, timedelta
 from typing import Optional
 
 import aiohttp
+import certifi
 import pandas as pd
 from bs4 import BeautifulSoup
 
 from constants import GRADE_MAP, NIGHT_VENUES
 
-OPEN_API_URL = "https://boatraceopenapi.github.io/results/v2/{year}/{date_str}.json"
+# Boatrace Open API v1：1日1ファイルに出走表・直前情報・結果が入っている（非公式・認証不要）
+# 本体は前年1月1日以降、それより前は api-archive にある（JSON の形は同じ）
+OPEN_API_URL = "https://boatraceopenapi.github.io/{repo}/v1/{year}/{date_str}.json"
+API_GRADE_MAP = {1: 4, 2: 3, 3: 2, 4: 1}  # rank_number（1=A1〜4=B2）→ GRADE_MAP と同じ数値
+# 1日分のデータで、値が入っている割合の下限。下回る日は取り込まずに止まる
+MIN_FILL_RATE = {
+    "racer_grade_num": 0.98, "win_rate": 0.98, "local_win_rate": 0.98,
+    "national_2rate": 0.98, "local_2rate": 0.98, "motor_rate": 0.98,
+    "st_avg": 0.85, "exhibition_time": 0.90, "exhibition_st": 0.90, "tilt": 0.90,
+}
+# 以下の boatrace.jp のページは --fallback でだけ使う（2026年11月から 403 で拒否されている）
 ENTRY_URL = "https://www.boatrace.jp/owpc/pc/race/racelist?rno={race_no}&jcd={venue_code}&hd={date_str}"
 BEFORE_URL = "https://www.boatrace.jp/owpc/pc/race/beforeinfo?rno={race_no}&jcd={venue_code}&hd={date_str}"
 RESULT_URL = "https://www.boatrace.jp/owpc/pc/race/raceresult?rno={race_no}&jcd={venue_code}&hd={date_str}"
@@ -363,71 +375,77 @@ async def collect_one_day(
         return await _collect_one_day_fallback(target_date, session, semaphore)
 
     date_str = target_date.strftime("%Y%m%d")
-
-    # 1. Open API でその日の全レース結果を取得（1リクエスト）
-    api_url = OPEN_API_URL.format(year=target_date.year, date_str=date_str)
+    repo = "api" if target_date.year >= date.today().year - 1 else "api-archive"
+    api_url = OPEN_API_URL.format(repo=repo, year=target_date.year, date_str=date_str)
     api_data = await _fetch_json(session, api_url)
-    if not api_data or "results" not in api_data:
-        return []
+    if not api_data:
+        raise CollectError(f"{date_str}: APIからデータを取得できませんでした（{api_url}）")
 
-    results = api_data["results"]
-
-    # 2. 出走表・直前情報を全レース分まとめて非同期取得
-    race_keys = list({(f"{r['race_stadium_number']:02d}", r["race_number"]) for r in results})
-    entry_tasks = [_fetch_entry(session, vc, rn, date_str, semaphore) for vc, rn in race_keys]
-    before_tasks = [_fetch_before(session, vc, rn, date_str, semaphore) for vc, rn in race_keys]
-    entry_results, before_results = await asyncio.gather(
-        asyncio.gather(*entry_tasks),
-        asyncio.gather(*before_tasks),
-    )
-    entries_map: dict[tuple, dict[int, dict]] = {
-        (vc, rn): ent for vc, rn, ent in entry_results
-    }
-    before_map: dict[tuple, dict[int, dict]] = {
-        (vc, rn): bi for vc, rn, bi in before_results
-    }
-
-    # 3. API結果・出走表・直前情報を結合してレコード生成
-    records = []
-    for race in results:
-        venue_code = f"{race['race_stadium_number']:02d}"
-        race_no = race["race_number"]
-        wind_speed = race.get("race_wind")
-        is_night = _is_night_race(venue_code, race_no)
-        entries = entries_map.get((venue_code, race_no), {})
-        before = before_map.get((venue_code, race_no), {})
-
-        for boat in race.get("boats", []):
-            boat_no = boat.get("racer_boat_number")
-            rank = boat.get("racer_place_number")
-            if not boat_no or not rank:
-                continue
-
-            entry = entries.get(boat_no, {})
-            bi = before.get(boat_no, {})
-            records.append({
-                "date": date_str,
-                "venue_code": venue_code,
-                "race_no": race_no,
-                "boat_no": boat_no,
-                "racer_grade_num": GRADE_MAP.get(entry.get("racer_grade", "B2"), 1),
-                "win_rate": entry.get("win_rate"),
-                "local_win_rate": entry.get("local_win_rate"),
-                "national_2rate": entry.get("national_2rate"),
-                "local_2rate": entry.get("local_2rate"),
-                "st_avg": entry.get("st_avg"),
-                "fly_count": entry.get("fly_count", 0),
-                "motor_rate": entry.get("motor_rate"),
-                "exhibition_time": bi.get("exhibition_time"),
-                "exhibition_st": bi.get("exhibition_st"),
-                "tilt": bi.get("tilt"),
-                "is_night": is_night,
-                "wind_speed": wind_speed,
-                "rank": rank,
-                "is_first": 1 if rank == 1 else 0,
-            })
-
+    records = _parse_open_api(api_data, date_str)
+    _check_records(records, date_str)
     return records
+
+
+class CollectError(Exception):
+    """取得の失敗やデータの欠けにより、その日を収集済みにできないことを表す。"""
+
+
+def _rate(value: Optional[float]) -> Optional[float]:
+    """% の値を小数にする（14.14 → 0.1414）。"""
+    return None if value is None else round(value / 100.0, 4)
+
+
+def _parse_open_api(api_data: dict, date_str: str) -> list[dict]:
+    """Open API v1 の1日分のJSONを学習用レコードに変換する。中止レース（着順なし）は含めない。"""
+    records = []
+    for venue_key, stadium in api_data["programs"]["stadiums"].items():
+        venue_code = f"{int(venue_key):02d}"
+        for race_key, race in stadium["races"].items():
+            race_no = int(race_key)
+            result = race.get("result") or {}
+            result_racers = result.get("racers") or {}
+            preview_racers = (race.get("preview") or {}).get("racers") or {}
+
+            for boat_key, entry in (race.get("racers") or {}).items():
+                rank = (result_racers.get(boat_key) or {}).get("place_number")
+                if not rank:
+                    continue
+                bi = preview_racers.get(boat_key) or {}
+                records.append({
+                    "date": date_str,
+                    "venue_code": venue_code,
+                    "race_no": race_no,
+                    "boat_no": int(boat_key),
+                    "racer_grade_num": API_GRADE_MAP.get(entry.get("rank_number")),
+                    "win_rate": entry.get("national_win_rate"),
+                    "local_win_rate": entry.get("local_win_rate"),
+                    "national_2rate": _rate(entry.get("national_top_2_percent")),
+                    "local_2rate": _rate(entry.get("local_top_2_percent")),
+                    # 平均STの 0 は「記録なし」（新人など）なので欠損として扱う
+                    "st_avg": entry.get("average_start_timing") or None,
+                    "fly_count": entry.get("flying_count"),
+                    "motor_rate": _rate(entry.get("motor_top_2_percent")),
+                    "exhibition_time": bi.get("exhibition_time"),
+                    "exhibition_st": bi.get("start_timing"),
+                    "tilt": bi.get("tilt_adjustment"),
+                    "is_night": _is_night_race(venue_code, race_no),
+                    "wind_speed": result.get("wind_speed"),
+                    "rank": rank,
+                    "is_first": 1 if rank == 1 else 0,
+                })
+    return records
+
+
+def _check_records(records: list[dict], date_str: str) -> None:
+    """空欄が多すぎる日を見つけて止める（取得元の不調に気づかず学習データへ入れるのを防ぐ）。"""
+    if not records:
+        raise CollectError(f"{date_str}: 着順の入ったレースが1件もありません")
+    for col, minimum in MIN_FILL_RATE.items():
+        filled = sum(r[col] is not None for r in records) / len(records)
+        if filled < minimum:
+            raise CollectError(
+                f"{date_str}: {col} が {filled:.1%} しか入っていません（下限 {minimum:.0%}）"
+            )
 
 
 def _load_state(state_file: str) -> dict:
@@ -502,7 +520,9 @@ def collect_incremental(
 
     async def run():
         nonlocal total_records
-        async with aiohttp.ClientSession() as session:
+        # macOS の Python は標準の証明書を持たないことがあるため、certifi の証明書で検証する
+        connector = aiohttp.TCPConnector(ssl=ssl.create_default_context(cafile=certifi.where()))
+        async with aiohttp.ClientSession(connector=connector) as session:
             for current in date_range:
                 print(f"  収集中: {current.strftime('%Y-%m-%d')}")
                 records = await collect_one_day(current, session, semaphore, use_fallback=use_fallback)
@@ -524,11 +544,17 @@ def collect_incremental(
                     state["forward_max"] = current.strftime("%Y%m%d")
                 _save_state(state, state_file)
 
-    asyncio.run(run())
+    error = None
+    try:
+        asyncio.run(run())
+    except CollectError as e:
+        error = e  # 失敗した日より前に集めた分は保存済み。後始末をしてから知らせる
 
-    if total_records == 0:
+    if total_records == 0 and error is None:
         print("収集レコードなし")
         return 0
+    if total_records == 0:
+        raise SystemExit(f"[ERROR] {error}\n収集を中止しました（この日は収集済みにしていません）")
 
     df_all = pd.read_csv(output_csv)
     before_count = len(df_all)
@@ -542,6 +568,8 @@ def collect_incremental(
     df_all.to_csv(output_csv, index=False)
     removed = before_count - len(df_all)
     print(f"追記: {total_records}件  削除(重複/2年超): {removed}件  合計: {len(df_all)}件")
+    if error is not None:
+        raise SystemExit(f"[ERROR] {error}\nこの日の手前で収集を中止しました（次回はこの日から再開します）")
     return total_records
 
 
