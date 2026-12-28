@@ -5,6 +5,7 @@
 
 import json
 import threading
+import time
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -519,6 +520,10 @@ async def build_settings_screen(page: ft.Page) -> None:
     page.update()
 
 
+# レースの終了状況がこの秒数より古ければ、会場を押したときに読み直す
+SCHEDULE_STALE_SEC = 180
+
+
 # ── トップ画面 ──────────────────────────────────────────────────
 def build_top_screen(page: ft.Page) -> None:
     state = {
@@ -528,7 +533,12 @@ def build_top_screen(page: ft.Page) -> None:
         "venue_btn": {},
         "race_btn": {},
         "schedule": {},  # venue_code -> {venue_code, venue_name, current_race}
+        "schedule_date": None,  # schedule の日付（YYYYMMDD）
+        "loaded_at": None,      # 最後に取得できた時刻（失敗時は None に戻し、次の操作で読み直す）
+        "loading": False,       # 終了状況の読み込み中か
     }
+    # 会場・レースの選択と、裏の読み込みによる画面反映が重ならないようにする
+    _state_lock = threading.RLock()
 
     # ヘッダー
     header = ft.Container(
@@ -578,15 +588,19 @@ def build_top_screen(page: ft.Page) -> None:
         state["venue_btn"][code] = btn
 
         def on_click(e, c=code, n=name):
-            state["race_no"] = None
-            for k, b in state["venue_btn"].items():
-                if b.disabled:
-                    continue
-                b.style = _venue_style("selected" if k == c else "normal")
-                b.update()
-            state["venue_code"] = c
-            state["venue_name"] = n
-            _apply_race_schedule(c)
+            with _state_lock:
+                if state["venue_btn"][c].disabled:
+                    return
+                state["race_no"] = None
+                state["venue_code"] = c
+                state["venue_name"] = n
+                for k, b in state["venue_btn"].items():
+                    if not b.disabled:
+                        b.style = _venue_style("selected" if k == c else "normal")
+                loaded_at = state["loaded_at"]
+                if loaded_at is None or time.monotonic() - loaded_at > SCHEDULE_STALE_SEC:
+                    _start_schedule_load()
+                _apply_race_schedule()
 
         btn.on_click = on_click
         return btn
@@ -602,23 +616,19 @@ def build_top_screen(page: ft.Page) -> None:
 
     # ── レース番号ボタン ──────────────────────────────────────
     def make_race_btn(rno: int) -> ft.OutlinedButton:
-        # 開催会場がわかるまではグレー（押せない）にしておく
+        # 会場を選ぶまではグレー（押せない）にしておく
         btn = ft.OutlinedButton(f"{rno}R", style=_venue_style("disabled"), disabled=True)
         state["race_btn"][rno] = btn
 
         def on_click(e, r=rno):
-            for k, b in state["race_btn"].items():
-                if b.disabled:
-                    continue
-                b.style = ft.ButtonStyle(
-                    color="#FFFFFF" if k == r else C_SUB,
-                    bgcolor=C_ACCENT if k == r else "transparent",
-                    side={"": ft.BorderSide(1, C_ACCENT if k == r else C_BORDER)},
-                    padding=_pad(h=4, v=4),
-                    shape=ft.RoundedRectangleBorder(radius=6),
-                )
-                b.update()
-            state["race_no"] = r
+            with _state_lock:
+                if state["race_btn"][r].disabled:
+                    return
+                state["race_no"] = r
+                for k, b in state["race_btn"].items():
+                    if not b.disabled:
+                        b.style = _venue_style("selected" if k == r else "normal")
+                        b.update()
 
         btn.on_click = on_click
         return btn
@@ -661,16 +671,19 @@ def build_top_screen(page: ft.Page) -> None:
                 pass  # セッション切断時など更新失敗は無視
 
     async def on_fetch(e):
+        # 裏の読み直しで選択が外れても影響を受けないよう、押した時点の選択を控える
+        with _state_lock:
+            vc, vn, rno = state["venue_code"], state["venue_name"], state["race_no"]
         disabled = await _load_disabled_features(page)
 
         if len(disabled) == len(FEATURE_LABELS):
             _update_ui("予測項目が0件です。設定画面で1つ以上チェックしてください", C_ERROR, False)
             return
 
-        if not state["venue_code"]:
+        if not vc:
             _update_ui("会場を選択してください", C_ERROR, False)
             return
-        if not state["race_no"]:
+        if not rno:
             _update_ui("レース番号を選択してください", C_ERROR, False)
             return
 
@@ -678,9 +691,7 @@ def build_top_screen(page: ft.Page) -> None:
 
         def _run():
             try:
-                result = _fetch_and_predict(
-                    state["venue_code"], state["venue_name"], state["race_no"], disabled,
-                )
+                result = _fetch_and_predict(vc, vn, rno, disabled)
                 if result is None:
                     _update_ui("出走情報を取得できませんでした（E001）", C_ERROR, False)
                     return
@@ -710,73 +721,90 @@ def build_top_screen(page: ft.Page) -> None:
                 btn.style = _venue_style("disabled")
         venue_note.value = note
         venue_note.color = C_SUB
-        # レース：会場を選んでいればその会場の状況で、未選択なら全レースを押せるようにする
-        _apply_race_schedule(state["venue_code"] or "")
+        _apply_race_schedule()
 
-    def _apply_race_schedule(vc: str) -> None:
-        """終了済みレースボタンを非活性化する。スケジュール未取得時は全レース有効。"""
-        current = state["schedule"].get(vc, {}).get("current_race")
-        selected = state["race_no"]
+    def _apply_race_schedule() -> None:
+        """選択中の会場で、終了していないレースだけを押せるようにする。会場が未選択ならすべてグレー。"""
+        vc = state["venue_code"]
+        note, color = "", C_SUB
+        if not vc:
+            first_open = 13
+        elif state["loading"]:
+            first_open = 13
+            note, color = "レースの状況を確認中…", C_WARN
+        else:
+            first_open = state["schedule"].get(vc, {}).get("current_race")
+            if first_open is None:
+                # 状況がわからないときは、使えなくならないよう全レースを押せるようにする
+                first_open = 1
+                note = "終了状況を確認できなかったため、全レースを表示しています"
+            elif first_open > 12:
+                note = "この会場の本日のレースは終了しました"
+        race_note.value = note
+        race_note.color = color
+
+        if state["race_no"] and state["race_no"] < first_open:
+            state["race_no"] = None
         for rno, btn in state["race_btn"].items():
-            ended = current is not None and rno < current
-            if ended:
-                btn.style = ft.ButtonStyle(
-                    color=C_DIS_TEXT, bgcolor=C_DIS_BG,
-                    side={"": ft.BorderSide(1, C_DIS_SIDE)},
-                    padding=_pad(h=4, v=4),
-                    shape=ft.RoundedRectangleBorder(radius=6),
-                )
-                btn.disabled = True
-                if state["race_no"] == rno:
-                    state["race_no"] = None
-            elif rno == selected:
-                btn.style = ft.ButtonStyle(
-                    color="#FFFFFF", bgcolor=C_ACCENT,
-                    side={"": ft.BorderSide(1, C_ACCENT)},
-                    padding=_pad(h=4, v=4),
-                    shape=ft.RoundedRectangleBorder(radius=6),
-                )
-                btn.disabled = False
+            btn.disabled = rno < first_open
+            if btn.disabled:
+                btn.style = _venue_style("disabled")
             else:
-                btn.style = ft.ButtonStyle(
-                    color=C_SUB, bgcolor="transparent",
-                    side={"": ft.BorderSide(1, C_BORDER)},
-                    padding=_pad(h=4, v=4),
-                    shape=ft.RoundedRectangleBorder(radius=6),
-                )
-                btn.disabled = False
+                btn.style = _venue_style("selected" if rno == state["race_no"] else "normal")
         try:
             page.update()
         except Exception:
             pass
 
     def _load_schedule() -> None:
-        state["schedule"] = {s["venue_code"]: s for s in scraper.get_today_schedule()}
-        cached = scraper.get_cached_venues()
-        if state["schedule"]:
-            _apply_venue_schedule(set(state["schedule"].keys()))
-        elif cached:
-            # 最新が取れなければ、記憶している開催会場を使う
-            _apply_venue_schedule(cached)
-        else:
-            # 最新も記憶も取れない場合は、使えなくならないよう全会場を押せるようにする
-            _apply_venue_schedule(
-                set(scraper.VENUE_CODES.values()),
-                "開催情報を取得できなかったため、全会場を表示しています",
-            )
+        # 通信中はロックを持たない（その間も会場を選べるようにする）
+        today = scraper.today_jst()
+        try:
+            schedule = {s["venue_code"]: s for s in scraper.get_today_schedule()}
+        except Exception as ex:
+            print(f"[WARN] 開催状況の取得に失敗: {ex}")
+            schedule = {}
+
+        with _state_lock:
+            if schedule:
+                state["schedule"] = schedule
+                state["schedule_date"] = today
+                state["loaded_at"] = time.monotonic()
+            else:
+                state["loaded_at"] = None
+                if state["schedule_date"] != today:
+                    state["schedule"] = {}  # 前日の状況は使わない
+            state["loading"] = False
+
+            # 最新が取れなければ、同じ日の前回の結果、記憶している開催会場の順に使う
+            active = set(state["schedule"]) or scraper.get_cached_venues()
+            if active:
+                _apply_venue_schedule(active)
+            else:
+                # どれもない場合は、使えなくならないよう全会場を押せるようにする
+                _apply_venue_schedule(
+                    set(scraper.VENUE_CODES.values()),
+                    "開催情報を取得できなかったため、全会場を表示しています",
+                )
+
+    def _start_schedule_load() -> None:
+        """終了状況の読み込みを裏で始める。読み込み中なら何もしない。"""
+        with _state_lock:
+            if state["loading"]:
+                return
+            state["loading"] = True
+        threading.Thread(target=_load_schedule, daemon=True).start()
 
     # ── 開催会場の初期表示 ─────────────────────────────────────
     # 記憶があれば最初から開催会場だけ押せる状態で表示する。なければ全会場グレーで待つ
     venue_note = ft.Text("", size=11, color=C_SUB)
+    race_note = ft.Text("", size=11, color=C_SUB)
     cached = scraper.get_cached_venues()
     if cached:
         for code, btn in state["venue_btn"].items():
             if code in cached:
                 btn.disabled = False
                 btn.style = _venue_style("normal")
-        for btn in state["race_btn"].values():
-            btn.disabled = False
-            btn.style = _venue_style("normal")
     else:
         # 取得中のメッセージは予想取得・更新中と同じオレンジ（C_WARN）
         venue_note.value = "開催会場を確認中…"
@@ -792,6 +820,7 @@ def build_top_screen(page: ft.Page) -> None:
                 venue_note,
                 venue_grid,
                 _label("レース番号を選択"),
+                race_note,
                 race_grid,
                 ft.Container(
                     content=fetch_btn,
@@ -806,4 +835,4 @@ def build_top_screen(page: ft.Page) -> None:
     page.update()
 
     # ページ描画後にスケジュール取得を開始
-    threading.Thread(target=_load_schedule, daemon=True).start()
+    _start_schedule_load()

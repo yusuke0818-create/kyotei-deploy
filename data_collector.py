@@ -30,7 +30,7 @@ ENTRY_URL = "https://www.boatrace.jp/owpc/pc/race/racelist?rno={race_no}&jcd={ve
 BEFORE_URL = "https://www.boatrace.jp/owpc/pc/race/beforeinfo?rno={race_no}&jcd={venue_code}&hd={date_str}"
 RESULT_URL = "https://www.boatrace.jp/owpc/pc/race/raceresult?rno={race_no}&jcd={venue_code}&hd={date_str}"
 INDEX_URL = "https://www.boatrace.jp/owpc/pc/race/index?hd={date_str}"
-HEADERS = {"User-Agent": "kyotei-yosou-tool/1.0 (contact: yusuke0818@gmail.com)"}
+HEADERS = {"User-Agent": "kyotei-yosou-tool/1.0"}
 
 TRAINING_CSV = "data/training_data.csv"
 STATE_FILE = "data/collection_state.json"

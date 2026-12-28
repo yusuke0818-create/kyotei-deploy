@@ -21,7 +21,7 @@ def today_jst() -> str:
 
 BASE_URL = "https://www.boatrace.jp"
 HEADERS = {
-    "User-Agent": "kyotei-yosou-tool/1.0 (contact: yusuke0818@gmail.com)"
+    "User-Agent": "kyotei-yosou-tool/1.0"
 }
 SLEEP_SEC = 0.8
 
@@ -538,29 +538,48 @@ def start_venue_refresher(interval_sec: int = VENUE_REFRESH_SEC) -> None:
     threading.Thread(target=_loop, daemon=True).start()
 
 
+def parse_current_races(soup: BeautifulSoup, date_str: str) -> dict[str, int | None]:
+    """開催会場ごとに「次に買えるレース番号」を返す。これより前のレースは発売終了。
+    全レースの発売が終わった会場は 13、判定できない会場は None。
+    """
+    active, finished, racelist_set = _schedule_links(soup, date_str)
+
+    # 全レース終了後は出走表・結果のリンクがどちらも12Rを指し、リンクでは区別できない。
+    # そのため「最終Ｒ発売終了」の表示で判定する（会場ごとに1つの tbody）
+    closed: set[str] = set()
+    for tbody in soup.find_all("tbody"):
+        if "最終R発売終了" in re.sub(r"\s+", "", _norm(tbody.get_text())):
+            closed |= _schedule_links(tbody, date_str)[0]
+
+    current: dict[str, int | None] = {}
+    for code in active:
+        if code in closed:
+            current[code] = 13
+        elif racelist_set.get(code):
+            # 出走表リンクは発売中のレースを指す（その前のレースは結果待ちでも締め切り済み）
+            current[code] = min(racelist_set[code])
+        elif finished.get(code):
+            current[code] = max(finished[code]) + 1
+        else:
+            current[code] = None
+    return current
+
+
 def get_today_schedule() -> list[dict]:
-    """本日の開催場一覧と現在/次レース番号を返す。
+    """本日の開催場一覧と、次に買えるレース番号を返す。取得失敗時は空リスト。
     [{"venue_code": "01", "venue_name": "桐生", "current_race": 5}, ...]
-    current_race: インデックスページの会場リンクから抽出したレース番号。
-                  取得できない場合は None（GUIでは全レース有効扱い）。
+    current_race の意味は parse_current_races を参照。
     取得できた開催会場は記憶にも反映する（当日の中止などを取り込むため）。
     """
     today_str = today_jst()
-
-    url = f"{BASE_URL}/owpc/pc/race/index"
-    soup = _fetch(url, skip_sleep=True)
+    soup = _fetch(f"{BASE_URL}/owpc/pc/race/index", skip_sleep=True)
     if soup is None:
         return []
 
-    active, finished, racelist_set = _schedule_links(soup, today_str)
-    if active:
-        _set_cached_venues(today_str, active)
-
-    result = []
-    for code in active:
-        # racelist と raceresult が同時に存在するレースは「ナビリンク」であり未終了
-        # raceresult のみ存在するレース = 真に終了済み
-        truly_done = finished.get(code, set()) - racelist_set.get(code, set())
-        cr = (max(truly_done) + 1) if truly_done else None
-        result.append({"venue_code": code, "venue_name": VENUE_NAMES.get(code, code), "current_race": cr})
-    return result
+    current = parse_current_races(soup, today_str)
+    if current:
+        _set_cached_venues(today_str, set(current))
+    return [
+        {"venue_code": code, "venue_name": VENUE_NAMES.get(code, code), "current_race": cr}
+        for code, cr in current.items()
+    ]
