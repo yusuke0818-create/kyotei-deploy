@@ -6,45 +6,25 @@
 import numpy as np
 import pandas as pd
 
+from combo_prob import combo_prob
 from constants import GRADE_MAP, NIGHT_VENUES
-from model import FEATURES, load_model, predict_proba
+from model import FEATURES, load_combo_scale, load_model, predict_proba
 
 _model = None
 _accuracy = None
+_combo_scale: dict = {}
 
 
 def initialize() -> float:
     """モデルをロードして的中率を返す。アプリ起動時に1回だけ呼ぶ。"""
-    global _model, _accuracy
+    global _model, _accuracy, _combo_scale
     _model, _accuracy = load_model()
+    _combo_scale = load_combo_scale()
     return _accuracy
 
 
 def _is_night_race(venue_code: str, race_no: int) -> int:
     return 1 if venue_code in NIGHT_VENUES and race_no >= 9 else 0
-
-
-def _combo_prob(probs_by_boat: dict, boats: list[int]) -> float:
-    """
-    条件付き確率で連単の1着確率を近似計算する。
-      2連単: P(A) × P(B|notA) ≈ P(A) × P(B)/(1-P(A))
-      3連単: P(A) × P(B|notA) × P(C|notA,notB)
-    """
-    if len(boats) == 2:
-        a, b = boats
-        p_a = probs_by_boat.get(a, 0.0)
-        denom = max(1.0 - p_a, 1e-6)
-        p_b_given = probs_by_boat.get(b, 0.0) / denom
-        return p_a * p_b_given
-    if len(boats) == 3:
-        a, b, c = boats
-        p_a = probs_by_boat.get(a, 0.0)
-        p_b = probs_by_boat.get(b, 0.0)
-        p_c = probs_by_boat.get(c, 0.0)
-        denom_b = max(1.0 - p_a, 1e-6)
-        denom_c = max(1.0 - p_a - p_b, 1e-6)
-        return p_a * (p_b / denom_b) * (p_c / denom_c)
-    return 0.0
 
 
 def predict(
@@ -163,7 +143,7 @@ def predict(
         key = f"{top2[0]}-{top2[1]}"
         odds_val = odds_2f.get(key)
         if odds_val and odds_val > 0:
-            cp = _combo_prob(probs_by_boat, top2)
+            cp = combo_prob([probs_by_boat[b] for b in top2], top2, _combo_scale)
             ev = round(cp * odds_val, 2)
             if ev > 1.0:
                 recommendations.append({
@@ -179,7 +159,7 @@ def predict(
         key = f"{top3[0]}-{top3[1]}-{top3[2]}"
         odds_val = odds_3f.get(key)
         if odds_val and odds_val > 0:
-            cp = _combo_prob(probs_by_boat, top3)
+            cp = combo_prob([probs_by_boat[b] for b in top3], top3, _combo_scale)
             ev = round(cp * odds_val, 2)
             if ev > 1.0:
                 recommendations.append({

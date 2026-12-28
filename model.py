@@ -12,6 +12,7 @@ import pandas as pd
 from sklearn.model_selection import train_test_split
 from xgboost import XGBClassifier
 
+from combo_prob import fit_combo_scale
 from race_features import RELATIVE_FEATURES, add_relative_features, mask_for_training
 
 MODEL_PATH = "data/model.pkl"
@@ -150,13 +151,19 @@ def train() -> float:
 
     accuracy = float(hit.sum()) / races if races > 0 else 0.0
 
+    # 連単の確率の補正割合も、学習に使っていない直近1年で決める
+    combo_scale = fit_combo_scale(df_test)
+
     # 本番用モデル：直近1年も含む全データで学習し直す（最新の結果を予想に反映するため）
     model = _fit_model(df)
 
     os.makedirs("data", exist_ok=True)
-    joblib.dump({"model": model, "accuracy": accuracy}, MODEL_PATH)
+    joblib.dump(
+        {"model": model, "accuracy": accuracy, "combo_scale": combo_scale}, MODEL_PATH
+    )
     print(f"モデル保存完了: {MODEL_PATH}")
     print(f"バックテスト単勝的中率: {accuracy:.1%}（{races}レース）")
+    print(f"連単の補正割合: {combo_scale}")
     return accuracy
 
 
@@ -169,6 +176,11 @@ def load_model() -> tuple:
         raise FileNotFoundError(f"モデルファイルが見つかりません: {MODEL_PATH}")
     payload = joblib.load(MODEL_PATH)
     return payload["model"], payload["accuracy"]
+
+
+def load_combo_scale() -> dict:
+    """model.pkl から連単の確率の補正割合を返す。古い形式で値がなければ空（補正なし）。"""
+    return joblib.load(MODEL_PATH).get("combo_scale", {})
 
 
 def predict_proba(model, features_df: pd.DataFrame) -> np.ndarray:
