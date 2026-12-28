@@ -12,10 +12,12 @@ import pandas as pd
 from sklearn.model_selection import train_test_split
 from xgboost import XGBClassifier
 
+from race_features import RELATIVE_FEATURES, add_relative_features, mask_for_training
+
 MODEL_PATH = "data/model.pkl"
 MERGED_CSV = "data/merged_data.csv"
 
-# 20特徴量
+# 外から渡す20特徴量
 # boat_noはone-hot化（コース位置ごとに独立した重みを学習するため）
 # venue_codeを追加（会場ごとにインコース有利度が異なるため）
 # XGBoostはNaNをネイティブで処理するため欠損値補完は不要
@@ -42,6 +44,9 @@ FEATURES = [
     "wind_speed",       # 風速（m/s。未取得時はNaN）
 ]
 
+# 学習と予想に使う39特徴量（同じレースの相手と比べた19指標を加える）
+MODEL_FEATURES = FEATURES + RELATIVE_FEATURES
+
 
 def _new_model() -> XGBClassifier:
     """未学習のモデルを返す。測定用と本番用で学習設定をそろえるため、ここだけで設定する。"""
@@ -55,6 +60,20 @@ def _new_model() -> XGBClassifier:
         n_jobs=-1,
         random_state=42,
     )
+
+
+def _fit_model(df: pd.DataFrame) -> XGBClassifier:
+    """df（FEATURES・is_first・race_id を持つ）で学習したモデルを返す。"""
+    # 6艇そろったレースだけを使う。2025-07-14 以前は失格などの艇が記録されておらず、
+    # 残った艇だけで比べるとレースの結果が学習に混じるため
+    full = df[df.groupby("race_id")["race_id"].transform("size") == 6]
+    if full.empty:
+        full = df
+    X = mask_for_training(full[FEATURES], full["race_id"])
+    X = add_relative_features(X, full["race_id"])
+    model = _new_model()
+    model.fit(X[MODEL_FEATURES], full["is_first"])
+    return model
 
 
 def train() -> float:
@@ -82,10 +101,12 @@ def train() -> float:
         if col not in df.columns:
             df[col] = np.nan
 
-    # 直近1年をテスト・それ以前を学習データとして時系列分割
-    X = df[FEATURES]
-    y = df["is_first"]
+    # レースごとの番号。レースを区別する列がなければ、従来どおり1行ずつ別のレースとして扱う
+    race_cols = [c for c in ["date", "venue_code", "race_no"] if c in df.columns]
+    df["race_id"] = df.groupby(race_cols).ngroup() if race_cols else df.index
 
+    # 直近1年をテスト・それ以前を学習データとして時系列分割
+    mask_test = None
     if "date" in df.columns:
         df_dates = df["date"].astype(int).astype(str)
         cutoff = df_dates.max()
@@ -96,39 +117,21 @@ def train() -> float:
         except ValueError:
             # 2/29 → 2/28 にフォールバック
             cutoff_1y_date = cutoff_date.replace(year=cutoff_date.year - 1, day=28)
-        cutoff_1y = cutoff_1y_date.strftime("%Y%m%d")
-        mask_test = df_dates >= cutoff_1y
-        # 学習データとテストデータ両方に十分なデータがある場合のみ時系列分割
-        if mask_test.sum() > 0 and (~mask_test).sum() > 0:
-            X_train, y_train = X[~mask_test], y[~mask_test]
-            X_test,  y_test  = X[mask_test],  y[mask_test]
-            df_test = df[mask_test].copy()
-        else:
-            # データが少なく時系列分割できない場合はランダム分割（水増しを防ぐ）
-            idx_train, idx_test = train_test_split(
-                df.index, test_size=0.2, random_state=42
-            )
-            X_train, y_train = X.loc[idx_train], y.loc[idx_train]
-            X_test,  y_test  = X.loc[idx_test],  y.loc[idx_test]
-            df_test = df.loc[idx_test].copy()
-    else:
-        idx_train, idx_test = train_test_split(
-            df.index, test_size=0.2, random_state=42
+        mask_test = df_dates >= cutoff_1y_date.strftime("%Y%m%d")
+    if mask_test is None or mask_test.all():
+        # 時系列分割できない場合はランダム分割（相手との比較が崩れないよう、レース単位で分ける）
+        _, test_races = train_test_split(
+            df["race_id"].unique(), test_size=0.2, random_state=42
         )
-        X_train, y_train = X.loc[idx_train], y.loc[idx_train]
-        X_test,  y_test  = X.loc[idx_test],  y.loc[idx_test]
-        df_test = df.loc[idx_test].copy()
+        mask_test = df["race_id"].isin(test_races)
 
     # 的中率の測定用モデル（直近1年を学習に含めない）
-    eval_model = _new_model()
-    eval_model.fit(X_train, y_train)
+    eval_model = _fit_model(df[~mask_test])
 
     # バックテスト的中率: 各レースで最も確率が高い艇が実際の1着かを計算
-    df_test = df_test.copy()
-    for col in FEATURES:
-        if col not in df_test.columns:
-            df_test[col] = np.nan
-    df_test["pred_prob"] = eval_model.predict_proba(df_test[FEATURES])[:, 1]
+    df_test = df[mask_test].copy()
+    X_test = add_relative_features(df_test[FEATURES], df_test["race_id"])
+    df_test["pred_prob"] = eval_model.predict_proba(X_test[MODEL_FEATURES])[:, 1]
 
     group_cols = [c for c in ["date", "venue_code", "race_no"] if c in df_test.columns]
     if group_cols:
@@ -148,8 +151,7 @@ def train() -> float:
     accuracy = float(hit.sum()) / races if races > 0 else 0.0
 
     # 本番用モデル：直近1年も含む全データで学習し直す（最新の結果を予想に反映するため）
-    model = _new_model()
-    model.fit(X, y)
+    model = _fit_model(df)
 
     os.makedirs("data", exist_ok=True)
     joblib.dump({"model": model, "accuracy": accuracy}, MODEL_PATH)
@@ -171,7 +173,7 @@ def load_model() -> tuple:
 
 def predict_proba(model, features_df: pd.DataFrame) -> np.ndarray:
     """
-    6艇分の特徴量DataFrameを受け取り、各艇の1着確率配列を返す。
+    1レース分（通常6艇）の特徴量DataFrameを受け取り、各艇の1着確率配列を返す。
     返り値: shape(n,) の確率配列（合計≒1.0に正規化済み）
     """
     # FEATURES列が不足している場合はNaNで補完
@@ -180,7 +182,9 @@ def predict_proba(model, features_df: pd.DataFrame) -> np.ndarray:
             features_df = features_df.copy()
             features_df[col] = np.nan
 
-    probs = model.predict_proba(features_df[FEATURES])[:, 1]
+    # 受け取った行を1つのレースとして、相手と比べた指標を加える
+    features = add_relative_features(features_df[FEATURES], np.zeros(len(features_df)))
+    probs = model.predict_proba(features[MODEL_FEATURES])[:, 1]
     total = probs.sum()
     if total > 0:
         probs = probs / total
