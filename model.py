@@ -43,9 +43,24 @@ FEATURES = [
 ]
 
 
+def _new_model() -> XGBClassifier:
+    """未学習のモデルを返す。測定用と本番用で学習設定をそろえるため、ここだけで設定する。"""
+    return XGBClassifier(
+        n_estimators=300,
+        max_depth=4,
+        learning_rate=0.05,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        eval_metric="logloss",
+        n_jobs=-1,
+        random_state=42,
+    )
+
+
 def train() -> float:
     """
     merge_csv.py で生成した merged_data.csv を読み込んでXGBoostを学習・model.pklに保存する。
+    保存するのは全データで学習したモデル。的中率は、直近1年を除いて学習した測定用モデルの値。
     返り値：バックテスト単勝的中率（例：0.423 = 42.3%）
     """
     if not os.path.exists(MERGED_CSV):
@@ -104,24 +119,16 @@ def train() -> float:
         X_test,  y_test  = X.loc[idx_test],  y.loc[idx_test]
         df_test = df.loc[idx_test].copy()
 
-    model = XGBClassifier(
-        n_estimators=300,
-        max_depth=4,
-        learning_rate=0.05,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        eval_metric="logloss",
-        n_jobs=-1,
-        random_state=42,
-    )
-    model.fit(X_train, y_train)
+    # 的中率の測定用モデル（直近1年を学習に含めない）
+    eval_model = _new_model()
+    eval_model.fit(X_train, y_train)
 
     # バックテスト的中率: 各レースで最も確率が高い艇が実際の1着かを計算
     df_test = df_test.copy()
     for col in FEATURES:
         if col not in df_test.columns:
             df_test[col] = np.nan
-    df_test["pred_prob"] = model.predict_proba(df_test[FEATURES])[:, 1]
+    df_test["pred_prob"] = eval_model.predict_proba(df_test[FEATURES])[:, 1]
 
     group_cols = [c for c in ["date", "venue_code", "race_no"] if c in df_test.columns]
     if group_cols:
@@ -139,6 +146,10 @@ def train() -> float:
         races = max(len(df_test) // 6, 1)
 
     accuracy = float(hit.sum()) / races if races > 0 else 0.0
+
+    # 本番用モデル：直近1年も含む全データで学習し直す（最新の結果を予想に反映するため）
+    model = _new_model()
+    model.fit(X, y)
 
     os.makedirs("data", exist_ok=True)
     joblib.dump({"model": model, "accuracy": accuracy}, MODEL_PATH)
